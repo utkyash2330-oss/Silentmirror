@@ -10,9 +10,12 @@ Requires GEMINI_API_KEY set alongside GROQ_API_KEY in Railway.
 """
 
 import os
+import logging
 from groq import Groq
 from google import genai
 from google.genai import types as genai_types
+
+logger = logging.getLogger(__name__)
 
 groq_client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
 gemini_client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
@@ -138,7 +141,10 @@ def get_completion(
 
     except Exception as e:
         if not _is_fallback_worthy_error(e):
+            logger.exception("Gemini failed with a non-fallback error")
             raise  # real bug — don't mask it
+
+        logger.warning("Gemini unavailable, falling back to Groq: %s", e)
 
         try:
             return _call_groq(system_prompt, messages, max_tokens), "groq"

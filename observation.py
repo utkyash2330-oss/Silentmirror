@@ -108,7 +108,8 @@ def _active_signal_count(db, user_id, category, mode):
             (user_id, category, mode)
         ).fetchone()
     else:
-        cutoff = (datetime.utcnow() - timedelta(days=decay)).isoformat()
+        # match SQLite CURRENT_TIMESTAMP format ("YYYY-MM-DD HH:MM:SS"), not isoformat()
+        cutoff = (datetime.utcnow() - timedelta(days=decay)).strftime("%Y-%m-%d %H:%M:%S")
         rows = db.execute(
             """SELECT COUNT(*) as c FROM signals
                WHERE user_id=? AND category=? AND mode=? AND status='active'

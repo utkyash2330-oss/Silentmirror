@@ -4,8 +4,11 @@ import sqlite3
 import re
 import os
 import time
+import logging
+import tempfile
 from collections import defaultdict, deque
 from dotenv import load_dotenv
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 # Loads .env into the real environment for LOCAL development. On
 # Railway (or any platform where you set real environment variables
@@ -14,6 +17,8 @@ from dotenv import load_dotenv
 # this call just silently no-ops. Must run before importing anything
 # that reads os.environ at import time (auth.py, llm_router.py).
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 import auth
 import observation
@@ -24,6 +29,10 @@ DB_PATH = "/data/silentmirror.db" if os.path.exists("/data") else "silentmirror.
 
 app = Flask(__name__)
 CORS(app)
+
+# Behind Railway's proxy, request.remote_addr is the proxy's IP. This makes
+# it the real client IP (from X-Forwarded-For) so rate limiting is per user.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 
 observation.init(DB_PATH)
 
@@ -135,8 +144,13 @@ print("Initializing database...")
 init_db()
 print("Database initialized.")
 
-SIG_TAG = re.compile(r'<sig category="([^"]+)">([^<]+)</sig>')
-MODE_TAG = re.compile(r'<mode>([^<]+)</mode>')
+# Tolerant: accepts extra attributes (e.g. a stray mode="...") so a
+# slightly-off tag is still parsed and stripped instead of leaking to the user.
+SIG_TAG = re.compile(r'<sig\b[^>]*?category="([^"]+)"[^>]*>(.*?)</sig>', re.DOTALL)
+SIG_ANY = re.compile(r'<sig\b.*?</sig>', re.DOTALL)
+VALID_CATEGORIES = {"recurring_state", "mentioned_intent", "saved_intent", "value_identity"}
+VALID_MODES = {"study", "health", "mirror", "custom", "general"}
+MODE_TAG = re.compile(r'<mode>([^<]*)</mode>')
 SESSION_RECAP_TAG = re.compile(r'<session_recap></session_recap>')
 # Safety net: catches a tag that got cut off mid-generation (truncation
 # near max_tokens) before its closing tag — the tags above only match
@@ -149,7 +163,7 @@ def load_history(user_id, limit=15):
     db = get_db()
     rows = db.execute(
         """SELECT role, content FROM history WHERE user_id=?
-           ORDER BY created_at DESC LIMIT ?""",
+           ORDER BY id DESC LIMIT ?""",
         (user_id, limit)
     ).fetchall()
     db.close()
@@ -180,19 +194,11 @@ def load_saved_summaries(user_id, limit=3):
 
 @app.route("/", methods=["GET"])
 def index():
+    # The secret is NOT injected into the page. In private mode the page
+    # asks for it once and keeps it in localStorage on that device only.
     html_path = os.path.join(os.path.dirname(__file__), "app", "SilentMirror_v2.html")
     with open(html_path, "r", encoding="utf-8") as f:
-        html = f.read()
-    # The committed file contains only the placeholder token below —
-    # the real secret exists ONLY in Railway's environment variable and
-    # is injected fresh into the page on every request. This means the
-    # real secret is never typed into any file that gets committed to
-    # git, ever again — not a manual step to remember, a structural fix.
-    html = html.replace(
-        'const SM_AUTH = "PASTE_YOUR_SM_SHARED_SECRET_HERE";',
-        f'const SM_AUTH = "{auth.SHARED_SECRET or ""}";'
-    )
-    return html
+        return f.read()
 
 
 @app.route("/routes")
@@ -205,10 +211,12 @@ def chat():
     if not check_chat_rate_limit(request.remote_addr):
         return jsonify({"error": "Rate limit reached. Please try again later."}), 429
 
-    data = request.json
+    data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
     message = data.get("message", "")
-    mode_override = (data.get("mode_override") or "").strip()
+    mode_override = (data.get("mode_override") or "").strip().lower()
+    if mode_override not in VALID_MODES:
+        mode_override = ""
 
     if not user_id or not message:
         return jsonify({"error": "Missing user_id or message"}), 400
@@ -253,13 +261,13 @@ def chat():
 
     history = load_history(user_id)
     history.append({"role": "user", "content": message})
-    save_to_db(user_id, "user", message)
 
     full_system = SYSTEM_PROMPT + context_block
 
     try:
         raw, provider = llm_router.get_completion(full_system, history, max_tokens=700)
-    except Exception as e:
+    except Exception:
+        logger.exception("LLM call failed")
         # Broad on purpose: llm_router's fallback logic should normally
         # catch provider issues and either recover via the other
         # provider or raise a clean RuntimeError. This is the last
@@ -274,14 +282,22 @@ def chat():
     mode_match = MODE_TAG.search(raw)
     model_mode = mode_match.group(1).strip() if mode_match else "general"
     live_mode = mode_override if mode_override else model_mode
+    if live_mode not in VALID_MODES:
+        live_mode = "general"
+
+    # only persist the exchange once the model actually answered, so a
+    # failed call doesn't leave a dangling user message in history
+    save_to_db(user_id, "user", message)
 
     # parse <sig> tags the model emitted; log each as a raw signal,
     # tagged with the single live_mode above rather than a second,
     # independent per-sig guess
     for category, phrase in SIG_TAG.findall(raw):
-        observation.log_signal(user_id, category.strip(), live_mode, phrase.strip(), source="chat")
+        category = category.strip()
+        if category in VALID_CATEGORIES and phrase.strip():
+            observation.log_signal(user_id, category, live_mode, phrase.strip(), source="chat")
 
-    reply = SIG_TAG.sub("", raw)
+    reply = SIG_ANY.sub("", raw)
     reply = MODE_TAG.sub("", reply)
     is_summary = bool(SESSION_RECAP_TAG.search(reply))
     reply = SESSION_RECAP_TAG.sub("", reply)
@@ -301,10 +317,12 @@ def chat():
 
 @app.route("/checkin", methods=["POST"])
 def checkin():
-    data = request.json
+    data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
     mood = data.get("mood", "")
     energy = data.get("energy", "")
+    if not user_id:
+        return jsonify({"error": "Missing user_id"}), 400
 
     db = get_db()
     db.execute("INSERT INTO checkins (user_id, mood, energy) VALUES (?, ?, ?)",
@@ -321,7 +339,7 @@ def checkin():
 
 @app.route("/reflection-feedback", methods=["POST"])
 def reflection_feedback():
-    data = request.json
+    data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
     reflection = data.get("reflection", "")
     response = data.get("response", "")
@@ -340,7 +358,7 @@ def reflection_feedback():
 
 @app.route("/save", methods=["POST"])
 def save_summary():
-    data = request.json
+    data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
     mode = data.get("mode", "general")
     topic = data.get("topic", "session")
@@ -360,11 +378,13 @@ def save_summary():
 
 @app.route("/journal", methods=["POST"])
 def add_journal():
-    data = request.json
+    data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
     entry = data.get("entry", "")
     mood = data.get("mood", "")
     mode = data.get("mode", "general")
+    if not user_id or not entry.strip():
+        return jsonify({"error": "Missing user_id or entry"}), 400
 
     db = get_db()
     db.execute(
@@ -442,7 +462,7 @@ def list_insights():
 
 @app.route("/insights", methods=["POST"])
 def save_insight():
-    data = request.json
+    data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
     category = data.get("category", "")
     mode = data.get("mode", "general")
@@ -466,7 +486,7 @@ def save_insight():
 
 @app.route("/insights/<int:insight_id>", methods=["PUT"])
 def edit_insight(insight_id):
-    data = request.json
+    data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
     new_text = data.get("user_text", "")
 
@@ -525,7 +545,7 @@ def list_hobbies():
 
 @app.route("/hobbies", methods=["POST"])
 def add_hobby():
-    data = request.json
+    data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
     name = data.get("name", "").strip()
     setting_type = data.get("setting_type", "any").strip().lower()
@@ -615,7 +635,30 @@ def import_db_file():
     if "file" not in request.files:
         return jsonify({"error": "No file provided"}), 400
     uploaded = request.files["file"]
-    uploaded.save(DB_PATH)
+
+    # write to a temp file in the same directory, validate, then swap in
+    # atomically — never overwrite the live database with unchecked bytes
+    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+    fd, tmp_path = tempfile.mkstemp(dir=db_dir, suffix=".db")
+    os.close(fd)
+    try:
+        uploaded.save(tmp_path)
+        with open(tmp_path, "rb") as f:
+            if f.read(16) != b"SQLite format 3\x00":
+                raise ValueError("not a SQLite file")
+        check = sqlite3.connect(tmp_path)
+        try:
+            ok = check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        finally:
+            check.close()
+        if not ok:
+            raise ValueError("integrity check failed")
+        os.replace(tmp_path, DB_PATH)
+    except Exception:
+        logger.exception("import-db rejected the uploaded file")
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        return jsonify({"error": "Invalid database file"}), 400
     return jsonify({"status": "restored"})
 
 
@@ -649,7 +692,7 @@ def export_data():
 
 @app.route("/data/reset", methods=["POST"])
 def reset_data():
-    user_id = request.json.get("user_id")
+    user_id = (request.get_json(silent=True) or {}).get("user_id")
     db = get_db()
     for table in ["history", "saved_summaries", "journal", "checkins",
                   "reflection_feedback", "signals", "contradictions", "users",
@@ -661,4 +704,4 @@ def reset_data():
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")

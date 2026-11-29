@@ -43,6 +43,11 @@ def check_auth():
     Called from a single before_request hook in app.py.
     Returns None if authorized, or a Flask response (401/500) if not.
     """
+    # CORS preflight requests can't carry custom headers (X-SM-Auth), so
+    # gating them makes every cross-origin call fail with a CORS error.
+    if request.method == "OPTIONS":
+        return None
+
     if request.path in PUBLIC_PATHS_ALWAYS:
         return None
 

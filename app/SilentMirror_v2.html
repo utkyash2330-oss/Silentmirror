@@ -505,11 +505,14 @@
 </div>
 
 <script>
-const BACKEND = "https://silentmirror-production.up.railway.app";
-// Must match the SM_SHARED_SECRET env var set on the Railway backend.
-// Fine for personal/private-repo use — see chat notes for what to do
-// before this repo ever goes public.
-const SM_AUTH = "";
+// Same-origin: Flask serves both this page and the API, so no hardcoded
+// URL is needed (avoids CORS errors if the Railway domain ever changes).
+const BACKEND = "";
+
+// The access key is NOT stored in this file. It is asked for once and kept
+// in this browser's localStorage. It must match SM_SHARED_SECRET on the server.
+let SM_AUTH = localStorage.getItem("sm_auth") || prompt("Enter access key:") || "";
+localStorage.setItem("sm_auth", SM_AUTH);
 const authHeaders = () => ({
   "Content-Type": "application/json",
   "X-SM-Auth": SM_AUTH
@@ -832,14 +835,18 @@ async function send() {
     });
 
     const data = await res.json().catch(() => ({}));
-removeTyping();
+    removeTyping();
 
-if (!res.ok) {
-  addMsg("assistant", data.error || `Server error (${res.status})`);
-} else {
-  if (data.reply) addMsg("assistant", data.reply, data.is_summary || false);
-  updateObs(data.pattern_count || 0, data.mode || "general");
-}
+    if (!res.ok) {
+      if (res.status === 401) localStorage.removeItem("sm_auth");
+      addMsg("assistant",
+        res.status === 401
+          ? "Access key was rejected. Reload the page and enter the correct key."
+          : (data.error || `Server error (${res.status})`));
+    } else {
+      if (data.reply) addMsg("assistant", data.reply, data.is_summary || false);
+      updateObs(data.pattern_count || 0, data.mode || "general");
+    }
 
   } catch (e) {
     removeTyping();
